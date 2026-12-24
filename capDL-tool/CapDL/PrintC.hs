@@ -251,6 +251,10 @@ showFrameFill (dest_offset:dest_len:info_type:extra)  =
             ".file_data_type = {.filename = " ++ filename ++ "," +++
             ".file_offset = " ++ file_offset +++
             "}},"
+        ("CDL_FrameFill_UserInfo",(user_info_type:offset:[])) ->
+            ".user_info_type = {.type = " ++ user_info_type ++ "," +++
+            ".offset = " ++ offset +++
+            "}},"
         _ -> "#error Bad CDL_FrameFill_BootInfo args"
 showFrameFill _  = ""
 

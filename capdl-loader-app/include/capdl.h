@@ -327,6 +327,7 @@ typedef enum {
     CDL_FrameFill_None = 0,
     CDL_FrameFill_BootInfo,
     CDL_FrameFill_FileData,
+    CDL_FrameFill_UserInfo,
 } CDL_FrameFillType_t;
 
 typedef enum {
@@ -349,6 +350,15 @@ typedef struct {
     size_t file_offset;
 } CDL_FrameFill_FileDataType_t;
 
+typedef enum {
+    CDL_FrameFill_UserInfo_UserImageFrames,
+} CDL_FrameFill_UserInfoEnum_t;
+
+typedef struct {
+    CDL_FrameFill_UserInfoEnum_t type;
+    size_t offset;
+} CDL_FrameFill_UserInfoType_t;
+
 typedef struct {
     CDL_FrameFillType_t type;
     size_t dest_offset;
@@ -356,6 +366,7 @@ typedef struct {
     union {
         CDL_FrameFill_BootInfoType_t bi_type;
         CDL_FrameFill_FileDataType_t file_data_type;
+        CDL_FrameFill_UserInfoType_t user_info_type;
     };
 } CDL_FrameFill_Element_t;
 

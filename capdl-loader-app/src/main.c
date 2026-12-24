@@ -95,6 +95,7 @@ uint32_t sid_number = 0;
 static char copy_addr_with_pt[PAGE_SIZE_4K * 16] __attribute__((aligned(PAGE_SIZE_4K * 16)));
 
 static seL4_BootInfoHeader *extended_bootinfo_table[SEL4_BOOTINFO_HEADER_NUM] = {0};
+static uint32_t num_user_image_frames = 0;
 
 /* helper functions ---------------------------------------------------------------------------- */
 
@@ -500,6 +501,60 @@ static void parse_bootinfo(seL4_BootInfo *bootinfo, CDL_Model *spec)
     ZF_LOGD("Loader is running in domain %d", bootinfo->initThreadDomain);
 
     first_arm_iospace = bootinfo->ioSpaceCaps.start;
+}
+
+static void parse_userinfo(seL4_BootInfo *bootinfo)
+{
+    ZF_LOGD("Calculating userImageFrames info...");
+
+    /* lowest_mapped_vaddr calculation copied directly from init_copy_frame() */
+    unsigned int num_user_image_frames_reported =
+        bootinfo->userImageFrames.end - bootinfo->userImageFrames.start;
+    unsigned int num_user_image_frames_measured =
+        (ROUND_UP((uintptr_t)&_end, PAGE_SIZE_4K) -
+         (uintptr_t)&__executable_start) / PAGE_SIZE_4K;
+
+    if (num_user_image_frames_reported < num_user_image_frames_measured) {
+        ZF_LOGE("Too few frames caps in bootinfo to back user image");
+        return;
+    }
+
+    size_t additional_user_image_bytes =
+        (num_user_image_frames_reported - num_user_image_frames_measured) * PAGE_SIZE_4K;
+
+    if (additional_user_image_bytes > (uintptr_t)&__executable_start) {
+        ZF_LOGE("User image padding too high to fit before start symbol");
+        return;
+    }
+
+    uintptr_t lowest_mapped_vaddr =
+        (uintptr_t)&__executable_start - additional_user_image_bytes;
+
+
+
+    printf("num_user_image_frames_reported %d\n", num_user_image_frames_reported);
+    printf("bootinfo->userImageFrames.start %d\n", bootinfo->userImageFrames.start);
+
+    for (unsigned int i = 0; i < get_num_userimageframes_symbols(); i++)
+    {
+        printf("symbol %s\n", _userimageframes_symbols[i].name);
+
+        seL4_CPtr region_cap_start = bootinfo->userImageFrames.start +
+                                     (((uintptr_t)_userimageframes_symbols[i].start -
+                                       lowest_mapped_vaddr) / PAGE_SIZE_4K);
+        printf("region_cap_start %d\n", region_cap_start);
+
+        _userimageframes_symbols[i].frame = region_cap_start;
+        printf("_userimageframes_symbols[%d].frame %d\n", i, _userimageframes_symbols[i].frame);
+
+        unsigned int num_frames = ((uintptr_t)_userimageframes_symbols[i].align_end -
+                                   (uintptr_t)_userimageframes_symbols[i].start) / PAGE_SIZE_4K;
+        printf("num align frames %d\n", num_frames);
+
+        unsigned int blob_size = (uintptr_t)_userimageframes_symbols[i].end -
+            (uintptr_t)_userimageframes_symbols[i].start;
+        printf("size bytes %d\n", blob_size);
+    }
 }
 
 #if !CONFIG_CAPDL_LOADER_STATIC_ALLOC
@@ -1979,6 +2034,30 @@ static void share_remap_caps(seL4_BootInfo *bootinfo, CDL_Model *spec)
 }
 #endif
 
+static void copy_userimageframe_caps(seL4_BootInfo *bootinfo, CDL_Model *spec)
+{
+    unsigned int num_user_image_frames_measured = (ROUND_UP((uintptr_t)&_end, PAGE_SIZE_4K) -
+                                                   (uintptr_t)&__executable_start) / PAGE_SIZE_4K;
+
+    for (CDL_ObjID id = 0; id < spec->num; id++) {
+        if (strcmp(CDL_Obj_Name(&spec->objects[id]), get_userimageframes_dest_cnode()) == 0) {
+            printf("Copying userimageframe caps into %s at cptr %d\n",
+                    get_userimageframes_dest_cnode(), get_userimageframes_dest_cslot());
+
+            CDL_Object *vm_cnode = get_spec_object(spec, id);
+            for (unsigned int j = 0; j < num_user_image_frames_measured; j++) {
+                seL4_Word dest_slot = get_userimageframes_dest_cslot() + j;
+                int ret = seL4_CNode_Copy(orig_caps(id), dest_slot, CDL_Obj_SizeBits(vm_cnode),
+                                            seL4_CapInitThreadCNode,
+                                            bootinfo->userImageFrames.start + j,
+                                            seL4_WordBits, seL4_ReadWrite);
+                ZF_LOGF_IF(ret, "Failed to add cap to %s slot %lu: %d",
+                            CDL_Obj_Name(vm_cnode), (unsigned long)dest_slot, ret);
+            }
+        }
+    }
+}
+
 static void start_threads(CDL_Model *spec)
 {
     ZF_LOGD("Starting threads...");
@@ -2066,6 +2145,19 @@ static void fill_frame_with_filedata(uintptr_t base, CDL_FrameFill_Element_t fra
     memcpy((void *)base + frame_fill.dest_offset, file + frame_fill.file_data_type.file_offset, frame_fill.dest_len);
 }
 
+static void fill_frame_with_userinfo(uintptr_t base, CDL_FrameFill_Element_t frame_fill)
+{
+    CDL_FrameFill_UserInfoEnum_t user_info_type = frame_fill.user_info_type.type;
+
+    switch (user_info_type) {
+        case CDL_FrameFill_UserInfo_UserImageFrames:
+            memcpy((void *)base, &num_user_image_frames, sizeof num_user_image_frames);
+            break;
+        default:
+            ZF_LOGF("Unrecognized user info type '%d'", user_info_type);
+    }
+}
+
 static void init_frame(CDL_Model *spec, CDL_ObjID obj_id, CDL_FrameFill_Element_t frame_fill)
 {
     seL4_CPtr cap = orig_caps(obj_id);
@@ -2093,6 +2185,9 @@ static void init_frame(CDL_Model *spec, CDL_ObjID obj_id, CDL_FrameFill_Element_
         break;
     case CDL_FrameFill_FileData:
         fill_frame_with_filedata(base, frame_fill);
+        break;
+    case CDL_FrameFill_UserInfo:
+        fill_frame_with_userinfo(base, frame_fill);
         break;
     default:
         ZF_LOGF("Unsupported frame fill type %u", frame_fill.type);
@@ -2305,6 +2400,7 @@ static void init_system(CDL_Model *spec)
     init_copy_frame(bootinfo);
 
     parse_bootinfo(bootinfo, spec);
+    parse_userinfo(bootinfo);
 
     create_objects(spec, bootinfo);
 #ifdef CONFIG_ARCH_RISCV
@@ -2330,6 +2426,7 @@ static void init_system(CDL_Model *spec)
     init_domains(spec);
 #ifdef CONFIG_CAPDL_IMAGE_REMAP
     share_remap_caps(bootinfo, spec);
+    copy_userimageframe_caps(bootinfo, spec);
 #endif
     start_threads(spec);
 
